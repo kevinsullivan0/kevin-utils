@@ -1,0 +1,179 @@
+#!/bin/bash
+
+# ==============================================================================
+# mdtopdf - Convert Markdown to PDF using Quarto and the Typst backend
+# ==============================================================================
+# Author: Antigravity
+# Design: UNIX philosophy of doing one thing and doing it well.
+# ==============================================================================
+
+set -euo pipefail
+
+# Find the directory where this script resides (to find the preprocessor sibling)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREPROCESSOR="${SCRIPT_DIR}/mdtopdf_preprocess"
+
+# Default values
+OUTPUT_FILE=""
+INPUT_FILE=""
+
+show_man_page() {
+    cat << 'EOF'
+MDTOPDF(1)                    User Commands                   MDTOPDF(1)
+
+NAME
+       mdtopdf - Convert Markdown to PDF using Quarto and Typst
+
+SYNOPSIS
+       mdtopdf [OPTIONS] <input_file.md>
+
+DESCRIPTION
+       mdtopdf converts a Markdown file into a high-quality PDF document
+       using Quarto with a Typst backend.
+
+       It applies structural preprocessing to address typical Markdown rendering
+       nuances and add support for Obsidian-flavored extensions:
+
+       - Lists: Inserts necessary blank lines before list blocks to ensure
+         they are parsed as lists rather than continuous paragraphs.
+       - Headers: Inserts blank lines before markdown headers (# to ######)
+         for clean spacing and parsing.
+       - LaTeX Math: Standardizes block math ($$ ... $$) with surrounding
+         blank lines for proper LaTeX-style display block rendering.
+       - Obsidian Callouts: Translates blockquotes containing Obsidian-style
+         callouts (e.g. > [!NOTE]) into native Quarto callout blocks.
+       - Obsidian Wikilinks: Resolves wiki links (e.g. [[Note Name]]) and
+         image embeds (e.g. ![[image.png|width]]) into standard Markdown
+         links and figures.
+
+OPTIONS
+       -o, --output <file.pdf>
+              Specify the output PDF file path. Defaults to <input_file>.pdf
+              in the same directory as the input file.
+
+       -h, --help
+              Display this manual page and exit.
+
+EXIT STATUS
+       0      Successful compilation.
+       1      Invalid arguments, missing dependencies, or rendering failure.
+
+REQUIREMENTS
+       Quarto (version 1.4+) must be installed and available on your system.
+
+EOF
+}
+
+# If no arguments are provided, show the man page and exit with error status 1
+if [[ $# -eq 0 ]]; then
+    show_man_page >&2
+    exit 1
+fi
+
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            show_man_page
+            exit 0
+            ;;
+        -o|--output)
+            if [[ -z "${2:-}" ]]; then
+                echo "Error: Output file path missing after $1" >&2
+                exit 1
+            fi
+            OUTPUT_FILE="$2"
+            shift 2
+            ;;
+        -*)
+            echo "Error: Unknown option $1" >&2
+            show_man_page >&2
+            exit 1
+            ;;
+        *)
+            if [[ -n "$INPUT_FILE" ]]; then
+                echo "Error: Multiple input files specified" >&2
+                exit 1
+            fi
+            INPUT_FILE="$1"
+            shift
+            ;;
+        esac
+done
+
+# Ensure input file was specified
+if [[ -z "$INPUT_FILE" ]]; then
+    echo "Error: No input file specified" >&2
+    show_man_page >&2
+    exit 1
+fi
+
+# Ensure input file exists
+if [[ ! -f "$INPUT_FILE" ]]; then
+    echo "Error: Input file '$INPUT_FILE' not found" >&2
+    exit 1
+fi
+
+# Ensure preprocessor helper exists and is executable
+if [[ ! -x "$PREPROCESSOR" ]]; then
+    echo "Error: Preprocessor helper not found at '$PREPROCESSOR' or not executable" >&2
+    exit 1
+fi
+
+# Check if Quarto is installed
+if ! command -v quarto &> /dev/null; then
+    echo "Error: 'quarto' command not found. Please install Quarto (https://quarto.org/)" >&2
+    exit 1
+fi
+
+# Determine default output file if not specified
+if [[ -z "$OUTPUT_FILE" ]]; then
+    BASENAME="$(basename "$INPUT_FILE")"
+    DIRNAME="$(dirname "$INPUT_FILE")"
+    WITHOUT_EXT="${BASENAME%.*}"
+    OUTPUT_FILE="${DIRNAME}/${WITHOUT_EXT}.pdf"
+fi
+
+# Resolve absolute path for output file before rendering
+OUTPUT_DIR="$(cd "$(dirname "$OUTPUT_FILE")" &>/dev/null && pwd)"
+OUTPUT_BASE="$(basename "$OUTPUT_FILE")"
+OUTPUT_ABS="${OUTPUT_DIR}/${OUTPUT_BASE}"
+
+# Determine directory of the input file
+INPUT_DIR="$(cd "$(dirname "$INPUT_FILE")" &>/dev/null && pwd)"
+INPUT_BASE="$(basename "$INPUT_FILE")"
+
+# Create a temporary unique base name in the same directory to resolve relative paths
+TEMP_BASE=".mdtopdf_tmp_$$"
+TEMP_QMD="${INPUT_DIR}/${TEMP_BASE}.qmd"
+TEMP_PDF="${INPUT_DIR}/${TEMP_BASE}.pdf"
+
+# Clean up trap for any intermediate files/folders created in the input directory
+cleanup() {
+    rm -f "$TEMP_QMD" "$TEMP_PDF"
+    rm -f "${INPUT_DIR}/${TEMP_BASE}.typ"
+    rm -rf "${INPUT_DIR}/${TEMP_BASE}_files"
+}
+trap cleanup EXIT INT TERM
+
+# Run the Swift preprocessor to format lists, headers, math blocks, and Obsidian syntax
+if ! "$PREPROCESSOR" "$INPUT_FILE" "$TEMP_QMD"; then
+    echo "Error: Preprocessing failed" >&2
+    exit 1
+fi
+
+# Run Quarto render inside the input file directory to ensure correct relative asset resolution
+(
+    cd "$INPUT_DIR"
+    quarto render "${TEMP_BASE}.qmd" --to typst &>/dev/null
+)
+
+# Check if the PDF was created successfully
+if [[ ! -f "$TEMP_PDF" ]]; then
+    echo "Error: Quarto/Typst failed to compile the document to PDF" >&2
+    exit 1
+fi
+
+# Move the generated PDF to its final destination
+mv "$TEMP_PDF" "$OUTPUT_ABS"
+echo "Success: Converted '$INPUT_FILE' to '$OUTPUT_FILE'"
